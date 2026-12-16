@@ -15,6 +15,7 @@ var _far_thread: Thread
 var _far_build: Dictionary = {}
 var _far_root: Node3D
 var _far_sectors: Dictionary = {}
+var _committed_near_this_frame := false
 
 func _ready() -> void:
     if coastline == null:
@@ -38,8 +39,10 @@ func _exit_tree() -> void:
     super._exit_tree()
 
 func _process(delta: float) -> void:
+    _committed_near_this_frame = false
     super._process(delta)
-    _prepare_far()
+    if not _committed_near_this_frame:
+        _prepare_far()
 
 func _remove_terrain_data(tile: Vector2i) -> void:
     var key := _tile_key(tile.x, tile.y)
@@ -91,14 +94,20 @@ static func _read_height(path: String) -> Dictionary:
             return {"error": "Non-finite terrain height: " + path}
     return {"heights": heights}
 
-static func _read_terrain(path: String, coast_path: String, tile: Vector2i, terrain_resolution: int) -> Dictionary:
+# Worker owns only file data and packed arrays. Scene, render and physics
+# resources are still created by _complete_near on the main thread.
+static func _read_terrain(path: String, coast_path: String, tile: Vector2i,
+        terrain_resolution: int, terrain_spacing: float) -> Dictionary:
     var payload := _read_height(path)
     if payload.has("error"):
         return payload
+    if payload.heights.size() != terrain_resolution * terrain_resolution:
+        return {"error": "Wrong terrain sample count: " + path}
     var coast := CoastGeometryScript.read_tile(coast_path, tile, terrain_resolution)
     if coast.has("error"):
         return coast
     payload.coast = coast
+    payload.geometry = _build_near_arrays(payload.heights, coast, terrain_resolution, terrain_spacing)
     return payload
 
 static func _read_overview(path: String, coast_path: String, width: int, depth: int) -> Dictionary:
@@ -120,7 +129,7 @@ func _start_jobs() -> void:
             continue
         var thread := Thread.new()
         var tile := _key_tile(key)
-        var error := thread.start(_read_terrain.bind("%s/%s" % [data_root, _tile_files[key]], coast_root, tile, resolution))
+        var error := thread.start(_read_terrain.bind("%s/%s" % [data_root, _tile_files[key]], coast_root, tile, resolution, spacing))
         if error != OK:
             _failed[key] = true
             push_error("Cannot start terrain/coast reader")
@@ -128,7 +137,14 @@ func _start_jobs() -> void:
         _jobs[key] = {"thread": thread, "generation": generation}
 
 func _poll_jobs() -> void:
-    for key in _jobs.keys():
+    # A fast outer tile must not win the commit slot over an already prepared
+    # inner tile at a boundary. Keep worker count and commits bounded.
+    var keys := _jobs.keys()
+    if keys.size() > 1:
+        var target_tile := _target_tile()
+        keys.sort_custom(func(a: String, b: String) -> bool:
+            return _key_tile(a).distance_squared_to(target_tile) < _key_tile(b).distance_squared_to(target_tile))
+    for key in keys:
         var thread: Thread = _jobs[key].thread
         if thread.is_alive():
             continue
@@ -148,29 +164,37 @@ func _poll_jobs() -> void:
         var tile_root := Node3D.new()
         tile_root.name = "TerrainTile_%d_%d" % [tile.x, tile.y]
         tile_root.position = coordinates.world_to_local(float(tile.x) * tile_size, float(tile.y) * tile_size)
-        _building = {"key": key, "tile": tile, "root": tile_root, "heights": payload.heights,
-            "coast": payload.coast, "cursor": 0, "land_cursor": 0,
-            "vertices": PackedVector3Array(), "indices": PackedInt32Array(),
-            "normals": PackedVector3Array(), "colors": PackedColorArray()}
+        _building = payload.geometry
+        _building["key"] = key
+        _building["tile"] = tile
+        _building["root"] = tile_root
+        _building["heights"] = payload.heights
+        _building["coast"] = payload.coast
 
 func _prepare_geometry() -> void:
-    if _building.is_empty():
-        return
-    var start := Time.get_ticks_usec()
-    while int(_building.cursor) < resolution:
-        _append_height_row(_building, int(_building.cursor))
-        _building.cursor += 1
-        if Time.get_ticks_usec() - start >= geometry_budget_us:
-            return
-    var land: PackedVector3Array = _building.coast.land
-    while int(_building.land_cursor) < land.size():
-        _append_near_triangle(_building, land, int(_building.land_cursor))
-        _building.land_cursor += 3
-        if Time.get_ticks_usec() - start >= geometry_budget_us:
-            return
-    _complete_near()
+    if not _building.is_empty():
+        _complete_near()
+        _committed_near_this_frame = true
 
-func _height_color(height: float, slope: float) -> Color:
+static func _build_near_arrays(heights: PackedFloat32Array, coast: Dictionary,
+        grid_size: int, grid_spacing: float) -> Dictionary:
+    var job := {"vertices": PackedVector3Array(), "indices": PackedInt32Array(),
+        "normals": PackedVector3Array(), "colors": PackedColorArray()}
+    for z in range(grid_size):
+        _append_height_row(job, z, heights, coast.mask, grid_size, grid_spacing)
+    var land: PackedVector3Array = coast.land
+    for cursor in range(0, land.size(), 3):
+        _append_near_triangle(job, land, cursor)
+    var indices: PackedInt32Array = job.indices
+    var vertices: PackedVector3Array = job.vertices
+    var faces := PackedVector3Array()
+    faces.resize(indices.size())
+    for i in range(indices.size()):
+        faces[i] = vertices[indices[i]]
+    job["collision_faces"] = faces
+    return job
+
+static func _height_color(height: float, slope: float) -> Color:
     if height < 2.0:
         return Color(0.38, 0.43, 0.25)
     var low := Color(0.24, 0.38, 0.14)
@@ -178,9 +202,8 @@ func _height_color(height: float, slope: float) -> Color:
     var color := low.lerp(high, clampf(height / 1800.0, 0.0, 1.0))
     return color.lerp(Color(0.48, 0.43, 0.34), clampf((slope - 0.45) * 0.8, 0.0, 0.65))
 
-func _append_height_row(job: Dictionary, z: int) -> void:
-    var heights: PackedFloat32Array = job.heights
-    var mask: PackedByteArray = job.coast.mask
+static func _append_height_row(job: Dictionary, z: int, heights: PackedFloat32Array,
+        mask: PackedByteArray, resolution: int, spacing: float) -> void:
     for x in range(resolution):
         var y := float(heights[z * resolution + x])
         var dx := (float(heights[z * resolution + maxi(x - 1, 0)]) - float(heights[z * resolution + mini(x + 1, resolution - 1)])) / (2.0 * spacing)
@@ -199,7 +222,7 @@ func _append_height_row(job: Dictionary, z: int) -> void:
         # Godot front faces are clockwise, opposite the upward shading normal.
         job.indices.append_array(PackedInt32Array([a, b, c, b, d, c]))
 
-func _append_near_triangle(job: Dictionary, vertices: PackedVector3Array, cursor: int) -> void:
+static func _append_near_triangle(job: Dictionary, vertices: PackedVector3Array, cursor: int) -> void:
     var a := vertices[cursor]
     var b := vertices[cursor + 1]
     var c := vertices[cursor + 2]
@@ -253,12 +276,9 @@ func _complete_near() -> void:
         instance.mesh = mesh
         tile_root.add_child(instance)
     if not _building.indices.is_empty():
-        var faces := PackedVector3Array()
-        for index in _building.indices:
-            faces.append(_building.vertices[index])
         var shape := ConcavePolygonShape3D.new()
         shape.backface_collision = true
-        shape.set_faces(faces)
+        shape.set_faces(_building.collision_faces)
         var collider := CollisionShape3D.new()
         collider.shape = shape
         var body := StaticBody3D.new()

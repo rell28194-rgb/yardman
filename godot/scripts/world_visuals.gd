@@ -23,6 +23,7 @@ var _reference_meshes: Dictionary = {}
 var _surface_noise: ImageTexture
 var _sky_material: ProceduralSkyMaterial
 var _sun: DirectionalLight3D
+var _sky_minute := -1
 
 func settings() -> Dictionary:
     var profile: Dictionary = PROFILES.get(quality, PROFILES.Balanced).duplicate()
@@ -145,12 +146,13 @@ func _regional_dryness(position_world: Vector2) -> float:
 func configure_environment(environment: Environment, sun: DirectionalLight3D) -> void:
     _sun = sun
     _sky_material = ProceduralSkyMaterial.new()
+    _sky_minute = -1
     _sky_material.sky_top_color = Color(0.16, 0.39, 0.67)
     _sky_material.sky_horizon_color = Color(0.76, 0.86, 0.91)
     _sky_material.ground_horizon_color = Color(0.73, 0.79, 0.76)
     _sky_material.ground_bottom_color = Color(0.22, 0.28, 0.21)
     _sky_material.sky_curve = 0.13
-    _sky_material.sun_angle_max = 7.0
+    _sky_material.sun_angle_max = 2.0
     _sky_material.sun_curve = 0.04
     var sky := Sky.new()
     sky.sky_material = _sky_material
@@ -175,19 +177,42 @@ func configure_environment(environment: Environment, sun: DirectionalLight3D) ->
     sun.shadow_normal_bias = 1.2
     update_daylight(10.0, environment)
 
+static func solar_direction(hour: float) -> Vector3:
+    # Approximate tropical equinox path in world coordinates (west is -X).
+    var phase := (hour - 6.0) * PI / 12.0
+    var elevation := deg_to_rad(72.0)
+    return Vector3(cos(phase), sin(phase) * sin(elevation), -sin(phase) * cos(elevation))
+
 func update_daylight(hour: float, environment: Environment) -> void:
-    var daylight := clampf(sin((hour - 6.0) * PI / 12.0), 0.0, 1.0)
-    var golden := clampf(1.0 - daylight * 2.4, 0.0, 1.0)
-    if _sun != null:
-        _sun.rotation_degrees = Vector3(90.0 - hour * 15.0, -35.0, 0.0)
-        _sun.light_energy = lerpf(0.07, 1.24, daylight)
-        _sun.light_color = Color(1.0, 0.95, 0.84).lerp(Color(1.0, 0.62, 0.36), golden * daylight)
-    environment.ambient_light_energy = lerpf(0.17, 0.72, sqrt(daylight))
-    environment.ambient_light_color = Color(0.31, 0.40, 0.59).lerp(Color(0.86, 0.89, 0.93), daylight)
-    environment.fog_light_color = Color(0.08, 0.12, 0.20).lerp(Color(0.78, 0.85, 0.86), daylight)
+    var direction := solar_direction(hour)
+    var daylight := smoothstep(0.0, 0.83, direction.y)
+    var sunup := smoothstep(0.0, 0.10, direction.y)
+    var twilight := smoothstep(-0.16, 0.01, direction.y) * (1.0 - smoothstep(0.04, 0.36, direction.y))
+    if is_instance_valid(_sun):
+        # DirectionalLight3D casts rays along -Z, toward the world.
+        _sun.basis = Basis.looking_at(-direction, Vector3.UP)
+        _sun.light_energy = lerpf(0.025, lerpf(0.50, 1.20, daylight), sunup)
+        _sun.light_color = Color(0.42, 0.49, 0.67).lerp(Color(1.0, 0.95, 0.83).lerp(Color(1.0, 0.57, 0.29), twilight), sunup)
+    environment.ambient_light_color = Color(0.31, 0.40, 0.59).lerp(Color(0.79, 0.88, 0.98), daylight).lerp(Color(0.59, 0.63, 0.77), twilight * 0.80)
+    environment.ambient_light_energy = lerpf(0.20, 0.68, daylight) + twilight * 0.14
+
+    # Changing sky material properties invalidates sky radiance. Update the
+    # palette on game-minute boundaries, not at the physics tick rate.
+    var game_minute := int(floor(fposmod(hour, 24.0) * 60.0))
+    if game_minute == _sky_minute:
+        return
+    _sky_minute = game_minute
+    var palette_elevation := solar_direction(float(game_minute) / 60.0).y
+    var sky_day := smoothstep(-0.10, 0.62, palette_elevation)
+    var sky_twilight := smoothstep(-0.17, 0.0, palette_elevation) * (1.0 - smoothstep(0.03, 0.37, palette_elevation))
+    var sky_horizon := Color(0.026, 0.043, 0.080).lerp(Color(0.67, 0.85, 0.92), sky_day).lerp(Color(0.94, 0.49, 0.27), sky_twilight * 0.76)
+    var ground_horizon := Color(0.020, 0.030, 0.055).lerp(Color(0.65, 0.75, 0.76), sky_day).lerp(sky_horizon, sky_twilight * 0.65)
     if _sky_material != null:
-        _sky_material.sky_top_color = Color(0.025, 0.05, 0.11).lerp(Color(0.16, 0.39, 0.67), sqrt(daylight))
-        _sky_material.sky_horizon_color = Color(0.10, 0.14, 0.22).lerp(Color(0.76, 0.86, 0.91), daylight)
+        _sky_material.sky_top_color = Color(0.008, 0.014, 0.035).lerp(Color(0.10, 0.36, 0.68), sky_day)
+        _sky_material.sky_horizon_color = sky_horizon
+        _sky_material.ground_horizon_color = ground_horizon
+        _sky_material.ground_bottom_color = Color(0.013, 0.020, 0.032).lerp(Color(0.22, 0.28, 0.21), sky_day)
+    environment.fog_light_color = ground_horizon
 
 func make_roadside(root: Node3D, segments: Array, tile: Vector2i, tile_size: float, terrain_sampler: Callable = Callable()) -> void:
     var existing := root.get_node_or_null("RoadsideProxy")

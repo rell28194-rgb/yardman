@@ -2,6 +2,14 @@
 
 Updated: 2026-10-29
 
+## 2026-12-16: mobile frame pacing and daylight pass
+
+- Base: canonical vehicle-master `e0f78a1`, Godot 4.7.2 Compatibility. No geography, world scale, renderer, map payload or vehicle assets changed.
+- Streaming: near-terrain worker threads now prepare geometry and collision-face data; one near tile uploads per frame, and the far overview yields on that frame. Tile readiness still waits for real collision and coast attachment.
+- Evidence: seven interleaved before/after runs of the nine-tile CPU fixture. Median summed main-thread time: 231.1 → 143.7 ms; median per-run peak streamer call: 25.0 → 17.7 ms; median wall time to nine loaded tiles: 252.0 → 164.5 ms. This is not Android FPS, and individual outliers still occur. Headless coast, winding, rebase and land/ocean collision checks passed.
+- Visuals: warmer tropical dawn/dusk, darker night haze and daylight-driven shadows without extra render passes or per-physics-frame palette writes. Canonical terrain shaders and reference assets are preserved. Godot 4.7.2 headless visual and weather checks, then Mesa OpenGL Compatibility fixture renders at daylight and dawn, passed.
+- Remaining acceptance: run the canonical game/world pack on a target Android device. Log p95/p99 frame time, collision-readiness stall duration separately, and thermal behavior over the same repeated route before claiming frame-rate gains or issuing a new APK.
+
 ## Default continuation rule
 
 Yardman is the active/default project. If the owner says `continue` without naming another project, resume Yardman from this checkpoint and inspect the live repository state before writing.

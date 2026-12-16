@@ -27,7 +27,8 @@ func _run() -> void:
     var sun := DirectionalLight3D.new()
     stage.add_child(sun)
     visuals.configure_environment(environment, sun)
-    visuals.update_daylight(10.0, environment)
+    var dawn := OS.get_environment("YARDMAN_VISUAL_DAWN") == "1"
+    visuals.update_daylight(6.2 if dawn else 10.0, environment)
     sun.shadow_enabled = true
     var vertices := PackedVector3Array()
     var normals := PackedVector3Array()
@@ -88,6 +89,14 @@ func _run() -> void:
     if target.is_empty():
         target = "user://visual-polish.png"
     var capture := get_root().get_texture().get_image()
+    if dawn:
+        var sky_pixel := capture.get_pixel(100, 130)
+        var ground_pixel := capture.get_pixel(100, 550)
+        var dawn_visible := sky_pixel.r > sky_pixel.b + 0.12 and ground_pixel.get_luminance() > 0.03
+        var save_error := capture.save_png(target)
+        print("YARDMAN_VISUALS_RENDER %s %s dawn_ground_luminance=%.3f" % ["PASS" if dawn_visible and save_error == OK else "FAIL", target, ground_pixel.get_luminance()])
+        quit(OK if dawn_visible and save_error == OK else 1)
+        return
     var colored_foliage := 0
     # The right horizon contains the actual MultiMesh tree crowns, excluding
     # the separately drawn foreground palm and the ground. Their first GL

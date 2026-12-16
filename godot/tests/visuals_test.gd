@@ -24,6 +24,18 @@ func _run() -> void:
     _check(sun.light_energy > 1.0 and environment.ambient_light_energy > 0.6, "Noon lighting is too dark")
     visuals.update_daylight(0.0, environment)
     _check(sun.light_energy < 0.15 and environment.ambient_light_energy < 0.25, "Daylight never transitions to night")
+    var night_haze := environment.fog_light_color
+    visuals.update_daylight(6.0, environment)
+    var sky_material := environment.sky.sky_material as ProceduralSkyMaterial
+    var dawn_horizon := sky_material.sky_horizon_color
+    _check(dawn_horizon.r > dawn_horizon.b, "Dawn horizon must be warm")
+    visuals.update_daylight(6.005, environment)
+    _check(dawn_horizon == sky_material.sky_horizon_color, "Sky palette changed within one game minute")
+    visuals.update_daylight(9.0, environment)
+    var sunlight := Visuals.solar_direction(9.0)
+    _check(sun.basis.z.dot(sunlight) > 0.999, "Sun lighting does not align with its visible disc")
+    _check(environment.fog_light_color.get_luminance() > night_haze.get_luminance(), "Night haze is as bright as day haze")
+    _check(Visuals.solar_direction(18.0).x < -0.99 and Visuals.solar_direction(6.0).x > 0.99, "Sun must rise in the east and set in the west")
     var segments: Array = []
     for i in range(90):
         var x := 100.0 + float(i % 15) * 60.0
